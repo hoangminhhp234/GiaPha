@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Trình Đọc Văn Bản AI - Giữ Sáng Màn Hình</title>
     <style>
-        /* CSS Thuần 100% - Hỗ trợ Sáng/Tối & Mobile-First */
+        /* CSS Thuần 100% - Không phụ thuộc thư viện ngoài, tương thích mọi trình duyệt & WebView */
         :root {
             --bg-body: #f1f5f9;
             --bg-card: #ffffff;
@@ -148,7 +148,7 @@
             background-color: #2563eb;
             color: #ffffff;
             flex: 2;
-            padding: 13px 16px;
+            padding: 13px 14px;
             font-size: 15px;
         }
 
@@ -165,6 +165,14 @@
             color: #ffffff;
             flex: 1;
             padding: 13px 10px;
+            font-size: 14px;
+        }
+
+        .btn-restart {
+            background-color: var(--bg-input);
+            color: var(--text-main);
+            border: 1px solid var(--border-input);
+            padding: 13px 11px;
             font-size: 14px;
         }
 
@@ -272,7 +280,7 @@
             background-color: #ffffff;
             border-radius: 50%;
             transition: transform 0.2s;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.25);
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
         }
 
         .toggle-switch input:checked + .toggle-slider {
@@ -310,6 +318,7 @@
             display: flex;
             gap: 8px;
             width: 100%;
+            flex-wrap: wrap;
         }
 
         /* Khung trạng thái & Tiến độ */
@@ -479,6 +488,7 @@
                 <button type="button" id="playBtn" class="btn-primary">▶ Đọc ngay</button>
                 <button type="button" id="pauseBtn" class="btn-warning" disabled>⏸ Tạm dừng</button>
                 <button type="button" id="stopBtn" class="btn-danger" disabled>⏹ Dừng</button>
+                <button type="button" id="restartBtn" class="btn-restart" title="Đọc lại từ đầu">🔄</button>
             </div>
 
             <div class="wakelock-bar">
@@ -518,7 +528,7 @@
                     <option value="DEFAULT_VI">🇻🇳 Giọng mặc định Tiếng Việt (vi-VN)</option>
                 </select>
                 <p id="voiceHint" class="hint-text">
-                    Mẹo: Mở file bằng trình duyệt <strong>Google Chrome</strong> hoặc <strong>Microsoft Edge</strong> để có giọng đọc tự nhiên và hỗ trợ giữ sáng màn hình tốt nhất.
+                    Mẹo: Mở file bằng trình duyệt <strong>Google Chrome</strong> hoặc <strong>Microsoft Edge</strong> để có giọng đọc tự nhiên và giữ sáng màn hình tốt nhất.
                 </p>
             </div>
 
@@ -564,7 +574,7 @@
     </div>
 
     <script>
-        // Giữ tham chiếu toàn cục chống trình duyệt thu gom rác (Garbage Collection) giữa chừng
+        // Biến toàn cục giữ tham chiếu Utterance chống trình duyệt thu gom rác (Garbage Collection)
         window.currentUtterance = null;
 
         (function () {
@@ -572,7 +582,7 @@
 
 Đoạn thứ nhất: Khi bạn bật công tắc "Giữ sáng màn hình khi đọc", trình duyệt sẽ duy trì màn hình luôn sáng trong suốt quá trình nghe truyện hoặc tài liệu dài, và tự động tắt giữ sáng khi đọc xong để tiết kiệm pin.
 
-Đoạn thứ hai: Văn bản dài được tự động chia nhỏ theo dấu câu dưới 175 ký tự, kết hợp khoảng nghỉ thông minh và bộ đếm giám sát giúp đọc liên tục hàng chục trang mà không bao giờ bị dừng giữa chừng.`;
+Đoạn thứ hai: Bạn có thể bấm Tạm dừng và Tiếp tục bất cứ lúc nào mà không bị mất vị trí câu đang đọc.`;
 
             // DOM Elements
             const textInput = document.getElementById('textInput');
@@ -586,6 +596,7 @@
             const playBtn = document.getElementById('playBtn');
             const pauseBtn = document.getElementById('pauseBtn');
             const stopBtn = document.getElementById('stopBtn');
+            const restartBtn = document.getElementById('restartBtn');
 
             const wakeLockToggle = document.getElementById('wakeLockToggle');
             const wakeLockStatus = document.getElementById('wakeLockStatus');
@@ -612,20 +623,25 @@
             const synth = isSpeechSupported ? window.speechSynthesis : null;
             const isWakeLockSupported = ('wakeLock' in navigator);
 
-            // State quản lý đọc & Wake Lock
-            let wakeLockSentinel = null;
+            // Biến trạng thái điều khiển phát âm thanh
             let availableVoices = [];
             let chunks = [];
-            let currentIndex = 0;
-            let isPlaying = false;
+            let currentChunkIndex = 0;
+            let isReading = false;
             let isPaused = false;
             let manualStop = false;
             let nextTimer = null;
             let watchdogTimer = null;
+            let resumeCheckTimer = null;
             let voicePollInterval = null;
             let sessionId = 0;
 
-            // --- QUẢN LÝ SCREEN WAKE LOCK API ---
+            // Biến quản lý Screen Wake Lock độc lập
+            let wakeLockSentinel = null;
+
+            // =========================================================
+            // 1. TÍNH NĂNG GIỮ SÁNG MÀN HÌNH ĐỘC LẬP (SCREEN WAKE LOCK)
+            // =========================================================
             function updateWakeLockBadge(state) {
                 wakeLockStatus.classList.remove('active');
                 if (state === 'active') {
@@ -645,41 +661,45 @@
             }
 
             async function requestWakeLock() {
-                if (!wakeLockToggle.checked) {
-                    updateWakeLockBadge('off');
-                    return;
-                }
-                if (!isWakeLockSupported) {
-                    updateWakeLockBadge('unsupported');
-                    return;
-                }
-                if (wakeLockSentinel !== null) {
-                    updateWakeLockBadge('active');
-                    return;
-                }
-
                 try {
+                    if (!wakeLockToggle.checked) {
+                        updateWakeLockBadge('off');
+                        return;
+                    }
+                    if (!isWakeLockSupported) {
+                        updateWakeLockBadge('unsupported');
+                        return;
+                    }
+                    if (wakeLockSentinel !== null) {
+                        updateWakeLockBadge('active');
+                        return;
+                    }
+
                     wakeLockSentinel = await navigator.wakeLock.request('screen');
                     updateWakeLockBadge('active');
 
                     wakeLockSentinel.addEventListener('release', () => {
                         wakeLockSentinel = null;
-                        if (!isPlaying || isPaused || !wakeLockToggle.checked) {
+                        if (!isReading || isPaused || !wakeLockToggle.checked) {
                             updateWakeLockBadge(wakeLockToggle.checked ? 'ready' : 'off');
                         }
                     });
                 } catch (err) {
-                    // Bỏ qua an toàn nếu WebView chặn hoặc thiết bị đang bật chế độ Siêu tiết kiệm pin
+                    // An toàn: không ảnh hưởng tới luồng đọc âm thanh nếu thiết bị từ chối Wake Lock
                     wakeLockSentinel = null;
-                    updateWakeLockBadge('ready');
+                    if (isWakeLockSupported) {
+                        updateWakeLockBadge(wakeLockToggle.checked ? 'ready' : 'off');
+                    }
                 }
             }
 
             async function releaseWakeLock() {
-                if (wakeLockSentinel !== null) {
-                    try {
+                try {
+                    if (wakeLockSentinel !== null) {
                         await wakeLockSentinel.release();
-                    } catch (e) {}
+                        wakeLockSentinel = null;
+                    }
+                } catch (err) {
                     wakeLockSentinel = null;
                 }
                 if (isWakeLockSupported) {
@@ -687,10 +707,9 @@
                 }
             }
 
-            // Lắng nghe sự kiện người dùng bật/tắt công tắc giữ sáng ngay khi đang đọc
             wakeLockToggle.addEventListener('change', () => {
                 if (wakeLockToggle.checked) {
-                    if (isPlaying && !isPaused) {
+                    if (isReading && !isPaused) {
                         requestWakeLock();
                     } else if (isWakeLockSupported) {
                         updateWakeLockBadge('ready');
@@ -700,14 +719,15 @@
                 }
             });
 
-            // Xin cấp lại Wake Lock khi người dùng chuyển sang app khác rồi quay lại trình duyệt trong lúc đang đọc
             document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible' && isPlaying && !isPaused && wakeLockToggle.checked) {
+                if (document.visibilityState === 'visible' && isReading && !isPaused && wakeLockToggle.checked) {
                     requestWakeLock();
                 }
             });
 
-            // --- GIAO DIỆN SÁNG / TỐI ---
+            // =========================================================
+            // 2. GIAO DIỆN SÁNG/TỐI, ĐẾM KÝ TỰ & THÔNG BÁO
+            // =========================================================
             themeBtn.addEventListener('click', () => {
                 const isDark = document.body.classList.toggle('dark');
                 themeBtn.textContent = isDark ? '☀️ Sáng' : '🌙 Tối';
@@ -727,7 +747,6 @@
                 showAlert('⚠️ <strong>Trình duyệt không hỗ trợ phát âm thanh:</strong> Khung xem trước hiện tại đang khóa tính năng đọc giọng nói. Hãy bấm <strong>"📥 Tải HTML"</strong> ở trên rồi mở file bằng <strong>Google Chrome</strong> hoặc <strong>Microsoft Edge</strong> để nghe trực tiếp!', true);
             }
 
-            // Khởi tạo văn bản mẫu & đếm ký tự/từ
             textInput.value = DEFAULT_SAMPLE;
             function updateCounters() {
                 const val = textInput.value;
@@ -738,7 +757,9 @@
             updateCounters();
             textInput.addEventListener('input', updateCounters);
 
-            // --- TẢI DANH SÁCH GIỌNG ĐỌC ---
+            // =========================================================
+            // 3. QUÉT & CHỌN GIỌNG ĐỌC HỆ THỐNG
+            // =========================================================
             function populateVoices(list) {
                 const previousVal = voiceSelect.value;
                 voiceSelect.innerHTML = '';
@@ -849,7 +870,7 @@
 
             refreshVoicesBtn.addEventListener('click', () => scanVoices(true));
 
-            // Cập nhật thanh trượt
+            // Thanh trượt thông số
             rateRange.addEventListener('input', () => {
                 rateVal.textContent = parseFloat(rateRange.value).toFixed(1) + 'x';
             });
@@ -860,7 +881,9 @@
                 volumeVal.textContent = Math.round(parseFloat(volumeRange.value) * 100) + '%';
             });
 
-            // --- TÁCH CÂU NGẮN & ĐỌC LIÊN TỤC ---
+            // =========================================================
+            // 4. CHIA CÂU NGẮN & LOGIC ĐIỀU KHIỂN SPEECHSYNTHESIS CHUẨN
+            // =========================================================
             function splitIntoShortChunks(text) {
                 const maxLen = 175;
                 const paragraphs = text.split(/\n+/);
@@ -919,6 +942,10 @@
                     clearTimeout(watchdogTimer);
                     watchdogTimer = null;
                 }
+                if (resumeCheckTimer) {
+                    clearTimeout(resumeCheckTimer);
+                    resumeCheckTimer = null;
+                }
             }
 
             function setControlsState(state) {
@@ -943,25 +970,44 @@
                 }
             }
 
+            // Khởi động Watchdog Timer cho câu hiện tại
+            function startWatchdogForChunk(activeSession, sentenceText, rateValue, onFallbackNext) {
+                if (watchdogTimer) {
+                    clearTimeout(watchdogTimer);
+                    watchdogTimer = null;
+                }
+                const safeDuration = Math.max(4500, Math.round((sentenceText.length * 120) / Math.min(rateValue, 1.0)));
+                watchdogTimer = setTimeout(() => {
+                    if (activeSession === sessionId && isReading && !isPaused && !manualStop) {
+                        if (!synth.speaking && !synth.pending) {
+                            onFallbackNext();
+                        }
+                    }
+                }, safeDuration);
+            }
+
             function moveNext(activeSession) {
-                if (activeSession !== sessionId || !isPlaying || isPaused || manualStop) return;
+                if (activeSession !== sessionId || !isReading || isPaused || manualStop) return;
                 clearAllTimers();
-                currentIndex++;
+                currentChunkIndex++;
                 nextTimer = setTimeout(() => {
-                    speakChunk(activeSession);
+                    speakChunk(currentChunkIndex, activeSession);
                 }, 60);
             }
 
-            function speakChunk(activeSession) {
-                if (!synth || activeSession !== sessionId || !isPlaying || isPaused || manualStop) return;
+            function speakChunk(index, activeSession) {
+                const currentSess = typeof activeSession === 'number' ? activeSession : sessionId;
+                if (!synth || currentSess !== sessionId || !isReading || isPaused || manualStop) return;
 
-                if (currentIndex >= chunks.length) {
+                if (index >= chunks.length) {
                     stopReading(true);
                     return;
                 }
 
+                currentChunkIndex = index;
                 clearAllTimers();
-                const sentence = chunks[currentIndex];
+
+                const sentence = chunks[currentChunkIndex];
                 const utter = new SpeechSynthesisUtterance(sentence);
                 window.currentUtterance = utter;
 
@@ -983,8 +1029,8 @@
                 utter.pitch = parseFloat(pitchRange.value) || 1.0;
                 utter.volume = parseFloat(volumeRange.value);
 
-                // Cập nhật thanh tiến độ & câu hiện tại
-                const step = currentIndex + 1;
+                // Cập nhật thanh tiến độ & khung hiển thị câu hiện tại
+                const step = currentChunkIndex + 1;
                 const total = chunks.length;
                 const pct = Math.round((step / total) * 100);
                 progressLabel.textContent = `${pct}% (${step}/${total} câu)`;
@@ -994,13 +1040,13 @@
                 let chunkCompleted = false;
 
                 utter.onend = () => {
-                    if (chunkCompleted || activeSession !== sessionId || manualStop) return;
+                    if (chunkCompleted || currentSess !== sessionId || manualStop || isPaused) return;
                     chunkCompleted = true;
-                    moveNext(activeSession);
+                    moveNext(currentSess);
                 };
 
                 utter.onerror = (err) => {
-                    if (chunkCompleted || activeSession !== sessionId || manualStop) return;
+                    if (chunkCompleted || currentSess !== sessionId || manualStop || isPaused) return;
                     const code = err && err.error ? err.error : 'unknown';
                     if (code === 'interrupted' || code === 'canceled') return;
                     chunkCompleted = true;
@@ -1011,26 +1057,22 @@
                         return;
                     }
 
-                    moveNext(activeSession);
+                    moveNext(currentSess);
                 };
 
-                // Watchdog timer dự phòng nếu trình duyệt bỏ qua sự kiện onend
-                const safeDuration = Math.max(4500, Math.round((sentence.length * 120) / Math.min(rate, 1.0)));
-                watchdogTimer = setTimeout(() => {
-                    if (!chunkCompleted && activeSession === sessionId && isPlaying && !isPaused && !manualStop) {
-                        if (!synth.speaking) {
-                            chunkCompleted = true;
-                            moveNext(activeSession);
-                        }
+                startWatchdogForChunk(currentSess, sentence, rate, () => {
+                    if (!chunkCompleted) {
+                        chunkCompleted = true;
+                        moveNext(currentSess);
                     }
-                }, safeDuration);
+                });
 
                 try {
                     if (synth.paused) synth.resume();
                     synth.speak(utter);
 
                     setTimeout(() => {
-                        if (activeSession === sessionId && isPlaying && !isPaused && !chunkCompleted && !synth.speaking && !synth.pending) {
+                        if (currentSess === sessionId && isReading && !isPaused && !chunkCompleted && !synth.speaking && !synth.pending) {
                             showAlert('💡 <strong>Không nghe thấy tiếng?</strong> Trình duyệt xem trước trên điện thoại thường chặn tính năng đọc văn bản. Bạn hãy bấm <strong>"📥 Tải HTML"</strong> ở trên cùng và mở file bằng <strong>Google Chrome</strong> hoặc <strong>Microsoft Edge</strong> nhé!', false);
                         }
                     }, 600);
@@ -1040,26 +1082,54 @@
                 }
             }
 
-            function startReading() {
+            // Bắt đầu đọc mới hoặc Tiếp tục đọc (Resume)
+            function startOrResumeReading() {
                 if (!synth) {
                     showAlert('⚠️ Trình duyệt không hỗ trợ đọc văn bản. Hãy tải file HTML về và mở bằng Chrome hoặc Edge.', true);
                     return;
                 }
 
-                // Tiếp tục khi đang tạm dừng
-                if (isPlaying && isPaused) {
+                // TRƯỜNG HỢP 1: ĐANG TẠM DỪNG -> TIẾP TỤC ĐỌC (RESUME)
+                if (isReading && isPaused) {
                     isPaused = false;
                     setControlsState('playing');
                     requestWakeLock();
-                    synth.resume();
-                    setTimeout(() => {
-                        if (isPlaying && !isPaused && !synth.speaking) {
-                            speakChunk(sessionId);
+
+                    const activeSess = sessionId;
+                    const sentence = chunks[currentChunkIndex] || '';
+                    const rate = parseFloat(rateRange.value) || 1.0;
+
+                    try {
+                        window.speechSynthesis.resume();
+                    } catch (e) {}
+
+                    // Khởi động lại watchdogTimer cho câu hiện tại
+                    startWatchdogForChunk(activeSess, sentence, rate, () => {
+                        moveNext(activeSess);
+                    });
+
+                    // Cơ chế dự phòng Android WebView: nếu sau 300ms trình duyệt không thực sự resume, phát lại từ câu hiện tại
+                    resumeCheckTimer = setTimeout(() => {
+                        if (activeSess === sessionId && isReading && !isPaused && !manualStop) {
+                            if (window.speechSynthesis.paused || !window.speechSynthesis.speaking) {
+                                manualStop = true;
+                                try {
+                                    window.speechSynthesis.cancel();
+                                } catch (e) {}
+                                setTimeout(() => {
+                                    if (activeSess === sessionId && isReading && !isPaused) {
+                                        manualStop = false;
+                                        speakChunk(currentChunkIndex, activeSess);
+                                    }
+                                }, 50);
+                            }
                         }
-                    }, 150);
+                    }, 300);
+
                     return;
                 }
 
+                // TRƯỜNG HỢP 2: ĐỌC MỚI TỪ ĐẦU
                 const rawText = textInput.value.trim();
                 if (!rawText) {
                     showAlert('⚠️ Vui lòng nhập nội dung văn bản vào ô trống trước khi bấm Đọc ngay!', false);
@@ -1077,35 +1147,43 @@
 
                 sessionId++;
                 const activeSession = sessionId;
-                currentIndex = 0;
-                isPlaying = true;
+                currentChunkIndex = 0;
+                isReading = true;
                 isPaused = false;
                 setControlsState('playing');
                 requestWakeLock();
 
                 setTimeout(() => {
                     manualStop = false;
-                    speakChunk(activeSession);
+                    speakChunk(0, activeSession);
                 }, 60);
             }
 
+            // Tạm dừng (Pause)
             function pauseReading() {
-                if (!synth || !isPlaying || isPaused) return;
+                if (!synth || !isReading || isPaused) return;
                 clearAllTimers();
                 isPaused = true;
-                synth.pause();
+                try {
+                    window.speechSynthesis.pause();
+                } catch (e) {}
                 setControlsState('paused');
                 releaseWakeLock();
             }
 
+            // Dừng hẳn (Stop)
             function stopReading(finishedAll) {
                 clearAllTimers();
                 sessionId++;
                 manualStop = true;
-                isPlaying = false;
+                isReading = false;
                 isPaused = false;
                 window.currentUtterance = null;
-                if (synth) synth.cancel();
+                if (synth) {
+                    try {
+                        synth.cancel();
+                    } catch (e) {}
+                }
                 setControlsState('idle');
                 releaseWakeLock();
 
@@ -1114,6 +1192,7 @@
                     progressBar.style.width = '100%';
                     currentSentenceBox.textContent = 'Hoàn thành đọc toàn bộ văn bản.';
                 } else {
+                    currentChunkIndex = 0;
                     progressBar.style.width = '0%';
                     progressLabel.textContent = '0% (0/0 câu)';
                     currentSentenceBox.textContent = 'Nhấn nút "▶ Đọc ngay" ở trên để bắt đầu nghe...';
@@ -1124,10 +1203,19 @@
                 }, 80);
             }
 
+            // Đọc lại từ đầu (Restart)
+            function restartReading() {
+                stopReading(false);
+                setTimeout(() => {
+                    startOrResumeReading();
+                }, 100);
+            }
+
             // Gán sự kiện điều khiển
-            playBtn.addEventListener('click', startReading);
+            playBtn.addEventListener('click', startOrResumeReading);
             pauseBtn.addEventListener('click', pauseReading);
             stopBtn.addEventListener('click', () => stopReading(false));
+            restartBtn.addEventListener('click', restartReading);
 
             sampleBtn.addEventListener('click', () => {
                 stopReading(false);
@@ -1143,7 +1231,7 @@
                 textInput.focus();
             });
 
-            // Tải file HTML trực tiếp bằng Blob
+            // Tải file HTML trực tiếp
             downloadBtn.addEventListener('click', () => {
                 try {
                     const fullHtml = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
@@ -1165,7 +1253,11 @@
             window.addEventListener('beforeunload', () => {
                 manualStop = true;
                 releaseWakeLock();
-                if (synth) synth.cancel();
+                if (synth) {
+                    try {
+                        synth.cancel();
+                    } catch (e) {}
+                }
             });
         })();
     </script>
