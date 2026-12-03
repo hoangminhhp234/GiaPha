@@ -635,6 +635,8 @@
             let resumeCheckTimer = null;
             let voicePollInterval = null;
             let sessionId = 0;
+            // Mỗi lần phát có một mã riêng để bỏ qua sự kiện đến muộn từ câu đã bị hủy.
+            let utteranceToken = 0;
 
             // Biến quản lý Screen Wake Lock độc lập
             let wakeLockSentinel = null;
@@ -1009,6 +1011,7 @@
 
                 const sentence = chunks[currentChunkIndex];
                 const utter = new SpeechSynthesisUtterance(sentence);
+                const thisUtteranceToken = ++utteranceToken;
                 window.currentUtterance = utter;
 
                 const selectedVoiceURI = voiceSelect.value;
@@ -1040,13 +1043,13 @@
                 let chunkCompleted = false;
 
                 utter.onend = () => {
-                    if (chunkCompleted || currentSess !== sessionId || manualStop || isPaused) return;
+                    if (chunkCompleted || currentSess !== sessionId || thisUtteranceToken !== utteranceToken || manualStop || isPaused) return;
                     chunkCompleted = true;
                     moveNext(currentSess);
                 };
 
                 utter.onerror = (err) => {
-                    if (chunkCompleted || currentSess !== sessionId || manualStop || isPaused) return;
+                    if (chunkCompleted || currentSess !== sessionId || thisUtteranceToken !== utteranceToken || manualStop || isPaused) return;
                     const code = err && err.error ? err.error : 'unknown';
                     if (code === 'interrupted' || code === 'canceled') return;
                     chunkCompleted = true;
@@ -1061,7 +1064,7 @@
                 };
 
                 startWatchdogForChunk(currentSess, sentence, rate, () => {
-                    if (!chunkCompleted) {
+                    if (thisUtteranceToken === utteranceToken && !chunkCompleted) {
                         chunkCompleted = true;
                         moveNext(currentSess);
                     }
@@ -1089,43 +1092,24 @@
                     return;
                 }
 
-                // TRƯỜNG HỢP 1: ĐANG TẠM DỪNG -> TIẾP TỤC ĐỌC (RESUME)
+                // TRƯỜNG HỢP 1: TIẾP TỤC SAU KHI TẠM DỪNG.
+                // Android WebView có thiết bị không khôi phục ổn định utterance cũ bằng resume().
+                // Vì vậy chủ động phát lại câu hiện tại để tránh giao diện báo đang đọc nhưng im tiếng.
                 if (isReading && isPaused) {
                     isPaused = false;
                     setControlsState('playing');
                     requestWakeLock();
 
                     const activeSess = sessionId;
-                    const sentence = chunks[currentChunkIndex] || '';
-                    const rate = parseFloat(rateRange.value) || 1.0;
+                    clearAllTimers();
+                    manualStop = true;
 
-                    try {
-                        window.speechSynthesis.resume();
-                    } catch (e) {}
-
-                    // Khởi động lại watchdogTimer cho câu hiện tại
-                    startWatchdogForChunk(activeSess, sentence, rate, () => {
-                        moveNext(activeSess);
-                    });
-
-                    // Cơ chế dự phòng Android WebView: nếu sau 300ms trình duyệt không thực sự resume, phát lại từ câu hiện tại
-                    resumeCheckTimer = setTimeout(() => {
-                        if (activeSess === sessionId && isReading && !isPaused && !manualStop) {
-                            if (window.speechSynthesis.paused || !window.speechSynthesis.speaking) {
-                                manualStop = true;
-                                try {
-                                    window.speechSynthesis.cancel();
-                                } catch (e) {}
-                                setTimeout(() => {
-                                    if (activeSess === sessionId && isReading && !isPaused) {
-                                        manualStop = false;
-                                        speakChunk(currentChunkIndex, activeSess);
-                                    }
-                                }, 50);
-                            }
-                        }
-                    }, 300);
-
+                    // Chờ hàng đợi SpeechSynthesis xử lý xong lệnh cancel được gửi khi tạm dừng.
+                    nextTimer = setTimeout(() => {
+                        if (activeSess !== sessionId || !isReading || isPaused) return;
+                        manualStop = false;
+                        speakChunk(currentChunkIndex, activeSess);
+                    }, 150);
                     return;
                 }
 
@@ -1164,9 +1148,17 @@
                 if (!synth || !isReading || isPaused) return;
                 clearAllTimers();
                 isPaused = true;
+                clearAllTimers();
+                // Vô hiệu hóa callback của utterance cũ trước khi hủy, tránh onerror đến muộn
+                // làm nhảy câu sau khi người dùng đã bấm Tiếp tục.
+                utteranceToken++;
+                manualStop = true;
                 try {
-                    window.speechSynthesis.pause();
+                    window.speechSynthesis.cancel();
                 } catch (e) {}
+                setTimeout(() => {
+                    if (isPaused) manualStop = false;
+                }, 100);
                 setControlsState('paused');
                 releaseWakeLock();
             }
@@ -1175,6 +1167,7 @@
             function stopReading(finishedAll) {
                 clearAllTimers();
                 sessionId++;
+                utteranceToken++;
                 manualStop = true;
                 isReading = false;
                 isPaused = false;
